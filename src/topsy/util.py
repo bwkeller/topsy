@@ -21,7 +21,37 @@ def preprocess_shader(shader_code, active_flags):
     for f in active_flags:
         shader_code = re.sub(f"^.*\[\[{f}]](.*)$", r"\1", shader_code, flags=re.MULTILINE)
     shader_code = re.sub(r"^.*\[\[[A-Z_]+]].*$", "", shader_code, flags=re.MULTILINE)
-    return shader_code
+
+    # process #ifdef / #else / #endif
+    lines = shader_code.splitlines()
+    output_lines: list[str] = []
+    include_stack: list[tuple[bool, bool]] = []
+    current_include = True
+
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith('#ifdef'):
+            _, flag = stripped.split(None, 1)
+            should_include = current_include and (flag in active_flags)
+            include_stack.append((current_include, should_include))
+            current_include = should_include
+
+        elif stripped.startswith('#else'):
+            parent_include, prev_include = include_stack[-1]
+            new_include = parent_include and not prev_include
+            include_stack[-1] = (parent_include, new_include)
+            current_include = new_include
+
+        elif stripped.startswith('#endif'):
+            parent_include, _ = include_stack.pop()
+            current_include = parent_include
+
+        elif current_include:
+            output_lines.append(line)
+
+    result = "\n".join(output_lines)
+
+    return result
 
 def is_inside_ipython():
     try:
@@ -42,14 +72,18 @@ def is_ipython_running_qt_event_loop():
 def determine_backend():
     if is_inside_ipython():
         pass
+
 class TimeGpuOperation:
     """Context manager for timing GPU operations"""
     def __init__(self, device, n_frames_smooth=10):
         self.device = device
         self.n_frames_smooth = n_frames_smooth
         self._recent_times = []
+        self._current_frame_duration = 0.0
+
     def __enter__(self):
-        self.start = time.time()
+        self.device.queue.on_submitted_work_done_sync()
+        self.__block_start = time.time()
         return self
 
     def __exit__(self, *args):
@@ -59,18 +93,23 @@ class TimeGpuOperation:
         # right now these don't seem to be implemented. So we need to make something block
         # until the current queue is complete. The hack here is to do a trivial read
         # operation
-        dummy_buffer = self.device.create_buffer(
-            size=16,
-            usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.COPY_SRC
-        )
-        self.device.queue.read_buffer(dummy_buffer, 0)
-        end = time.time()
 
-        self.end = time.time()
-        self.last_duration = self.end - self.start
+        self.device.queue.on_submitted_work_done_sync()
+        block_end = time.time()
+        self._current_frame_duration += block_end - self.__block_start
+
+    def end_frame(self):
+        self.last_duration = self._current_frame_duration
+        self._current_frame_duration = 0.0
+
         self._recent_times.append(self.last_duration)
         if len(self._recent_times) > self.n_frames_smooth:
             self._recent_times.pop(0)
+
+    def total_time_in_frame(self):
+        """Return the time elapsed in GPU operations since the last call to end_frame"""
+        return self._current_frame_duration
+
     @property
     def running_mean_duration(self):
         return np.mean(self._recent_times)

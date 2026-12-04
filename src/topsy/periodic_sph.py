@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from topsy.drawreason import DrawReason
+
 from . import sph
 from . import overlay
 
@@ -12,11 +14,12 @@ import numpy as np
 import wgpu
 
 class PeriodicSPHAccumulationOverlay(overlay.Overlay):
-    _blending = (
-                    wgpu.BlendFactor.one,
-                    wgpu.BlendFactor.one,
-                    wgpu.BlendOperation.add,
-                 )
+    _blending = {
+        "src_factor": wgpu.BlendFactor.one,
+        "dst_factor": wgpu.BlendFactor.one,
+        "operation": wgpu.BlendOperation.add
+    }
+
     def __init__(self, visualizer: Visualizer, source_texture: wgpu.GPUTexture):
         self._texture = source_texture
         self.num_repetitions = 0
@@ -53,23 +56,34 @@ class PeriodicSPHAccumulationOverlay(overlay.Overlay):
     def render_contents(self) -> np.ndarray:
         # must be implemented, but should never be called because texture is provided externally
         raise RuntimeError("SPHAccumulationOverlay.render_contents() should never be called")
+
 class PeriodicSPH(sph.SPH):
-    def __init__(self, visualizer, render_texture):
-        self._final_render_texture = render_texture
-        proxy_render_texture =  visualizer.device.create_texture(
-                size=render_texture.size,
-                format=render_texture.format,
-                usage=render_texture.usage,
+    def __init__(self, visualizer, render_size):
+        super().__init__(visualizer, render_size, wrapping=True)
+        self._periodic_texture =  visualizer.device.create_texture(
+                size=self._render_texture.size,
+                format=self._render_texture.format,
+                usage=self._render_texture.usage,
                 label=f"proxy_sph"
             )
-        self._accumulator = PeriodicSPHAccumulationOverlay(visualizer, proxy_render_texture)
-        super().__init__(visualizer, proxy_render_texture, wrapping=True)
+        self._accumulator = PeriodicSPHAccumulationOverlay(visualizer, self._render_texture)
 
-    def encode_render_pass(self, command_encoder):
-        super().encode_render_pass(command_encoder)
+    def get_output_texture(self) -> wgpu.Texture:
+        return self._periodic_texture
+
+    def render(self, draw_reason=DrawReason.CHANGE):
+        if draw_reason == DrawReason.PRESENTATION_CHANGE:
+            return
+
+        super().render(draw_reason)
+
+        command_encoder = self._visualizer.device.create_command_encoder(label="PeriodicSPH")
         self._accumulator.num_repetitions = 2
         self._accumulator.rotation_matrix = self.rotation_matrix
-        self._accumulator.panel_scale = self._visualizer.periodicity_scale/self._visualizer.scale
+        self._accumulator.panel_scale = self._visualizer.periodicity_scale / self._visualizer.scale
 
-        self._accumulator.encode_render_pass(command_encoder, self._final_render_texture.create_view(), True)
+        self._accumulator.encode_render_pass(command_encoder, self._periodic_texture.create_view(), True)
+
+        encoded_render_pass = command_encoder.finish()
+        self._device.queue.submit([encoded_render_pass])
 

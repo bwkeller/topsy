@@ -4,16 +4,15 @@ import logging
 import numpy as np
 import time
 import wgpu
-import math
-import time
-import matplotlib
 
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Optional
 
 from . import config
 from . import canvas
 from . import colormap
-from . import multiresolution_sph, sph, periodic_sph
+from . import sph, periodic_sph
 from . import colorbar
 from . import text
 from . import scalebar
@@ -22,71 +21,77 @@ from . import util
 from . import line
 from . import simcube
 from . import view_synchronizer
+from . import particle_buffers
 from .drawreason import DrawReason
-from .sphere import SphereOverlay  # assuming you save the SphereOverlay class in sphere.py
-
+from .sphere import SphereOverlay
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+
 class VisualizerBase:
+
     colorbar_aspect_ratio = config.COLORBAR_ASPECT_RATIO
     show_status = True
     device = None # device will be shared across all instances
 
-    def __init__(self, data_loader_class = loader.TestDataLoader, data_loader_args = (),
+    _sph : Optional[sph.SPH]
+    _colormap: Optional[colormap.ColormapHolder]
+    _colorbar: Optional[colorbar.ColorbarOverlay]
+    data_loader: loader.AbstractDataLoader
+
+    def __init__(self, data_loader_class = loader.TestDataLoader, data_loader_args = (), data_loader_kwargs={},
                  *, render_resolution = config.DEFAULT_RESOLUTION, periodic_tiling = False,
-                 colormap_name = config.DEFAULT_COLORMAP, canvas_class = canvas.VisualizerCanvas):
-        self.split_screen_enabled = False  # Flag to track split-screen state
-        self._colormap_name = colormap_name
+                 colormap_name = config.DEFAULT_COLORMAP, canvas_class = canvas.VisualizerCanvas,
+                 render_mode='univariate'):
+        
         self._render_resolution = render_resolution
+        self._colorbar = None
+        self._sph = None
+        self._colormap = None
+        self._encoder_executor = ThreadPoolExecutor(max_workers=1) # 1 worker to prevent GIL contention
+
         self.crosshairs_visible = False
 
         self._prevent_sph_rendering = False # when True, prevents the sph from rendering, to ensure quick screen updates
-        self.vmin_vmax_is_set = False
 
         self.show_colorbar = True
         self.show_scalebar = True
-        
-        # initialize mouse position attributes
-        self.last_mouse_x = 0
-        self.last_mouse_y = 0
+        self.show_sphere = False # wireframe sphere for 3D region selection
+        self.split_screen_enabled = False
 
-        # initialize mouse absolute position attributes
-        self.abs_x = 0
-        self.abs_y = 0
+        # colormap vmin/vmax as most recently auto-ranged (or set by the user); used as the reference
+        # for the contrast slider so that shifts don't compound
+        self.original_vmin = None
+        self.original_vmax = None
 
-        self.show_sphere = False
+        self._validate_render_mode(render_mode)
+        self._render_mode = render_mode
         self.canvas = canvas_class(visualizer=self, title="topsy")
-
+        
         self._setup_wgpu()
+        self._configure_canvas_context()
+        self._initialize_data_loader_and_buffers(data_loader_class, data_loader_args, data_loader_kwargs)
+        self._initialize_overlays()
 
-        self._sphere_overlay = SphereOverlay(self, position=(0, 0, 0), radius=2000) # previous radius was too tiny, probably need to set default radius proportional to the simulation size
-
-        self.data_loader = data_loader_class(self.device, *data_loader_args)
-
-        self.periodicity_scale = self.data_loader.get_periodicity_scale()
-
-        self._colormap = colormap.Colormap(self, weighted_average = False)
         self._periodic_tiling = periodic_tiling
 
-        # maintain original min/max values for color shift to reference (instead of compounding based on updated vmin/vmax)
-        self.original_vmin = None # by default, vmin/vmax are set to 0/1 -> set to None initially, wait for autorange_vmin_vmax to set the colormap's original vmin/vmax
-        self.original_vmax = None
-        
-        self._colormap_exponent = 1.0 # exponent to shift vmin/vmax by (1.0 means linear shift)
-
-        if periodic_tiling:
-            self._sph = periodic_sph.PeriodicSPH(self, self.render_texture)
-        else:
-            self._sph = sph.SPH(self, self.render_texture)
-        #self._sph = multiresolution_sph.MultiresolutionSPH(self, self.render_texture)
+        self._initialize_sph_and_colormap_and_bar(colormap_name)
 
         self._last_status_update = 0.0
-        self._status = text.TextOverlay(self, "topsy", (-0.9, 0.9), 80, color=(1, 1, 1, 1))
 
-        self._colorbar = colorbar.ColorbarOverlay(self, 0.0, 1.0, self.colormap_name, "TODO")
+    def _initialize_data_loader_and_buffers(self, data_loader_class, data_loader_args, data_loader_kwargs):
+        self.data_loader = data_loader_class(self.device, *data_loader_args, **data_loader_kwargs)
+        self.particle_buffers = particle_buffers.ParticleBuffers(self.data_loader, self.device,
+                                                                 self.data_loader.get_render_progression().get_max_particle_regions_per_block())
+
+        self.periodicity_scale = self.data_loader.get_periodicity_scale()
+        
+
+    def _initialize_overlays(self):
+        self._status = text.TextOverlay(self, "topsy", (-0.9, 0.9), 40, color=(1, 1, 1, 1))
+
         self._scalebar = scalebar.ScalebarOverlay(self)
-        # self._colorslider = colorslider.ColorSliderOverlay(self)
 
         self._crosshairs = line.Line(self,
                                      [(-1, 0,0,0), (1, 0,0,0),
@@ -96,127 +101,158 @@ class VisualizerBase:
                                      , 10.0)
         self._cube = simcube.SimCube(self, (1, 1, 1, 0.3), 10.0)
 
-        self._render_timer = util.TimeGpuOperation(self.device)
+        old_sphere = getattr(self, "_sphere_overlay", None)
+        if old_sphere is not None:
+            sphere_position, sphere_radius = old_sphere.position, old_sphere.radius
+        else:
+            sphere_position = self.data_loader.get_initial_center()
+            sphere_radius = 0.25 * self.data_loader.get_initial_view_width()
+        self._sphere_overlay = SphereOverlay(self, position=sphere_position, radius=sphere_radius)
 
-        self.invalidate(DrawReason.INITIAL_UPDATE)
+    def _get_sph_class_for_render_mode_and_dimension(self, render_mode, mass_qty_buffer_dimension):
+        """Map render mode to appropriate SPH class."""
+        if (render_mode == 'rgb' or render_mode == 'rgb-hdr') and mass_qty_buffer_dimension == 3:
+            return sph.RGBSPH
+        elif render_mode == 'surface' and mass_qty_buffer_dimension == 3:
+            return sph.DepthSPHWithOcclusion
+        else:  # 'univariate', 'bivariate'
+            if mass_qty_buffer_dimension == 3:
+                return sph.SPH
+            elif mass_qty_buffer_dimension == 4:
+                return sph.LOSVectorSPH
 
-        self.projection_matrix = self.create_projection_matrix()
-        self.view_matrix = np.eye(4)
+        raise(ValueError(f"Unsupported render mode '{render_mode}' or mass/quantity buffer dimension) '{mass_qty_buffer_dimension}'"))
+
+    def _get_colormap_parameters_for_render_mode(self, render_mode):
+        """Generate colormap parameters for the given render mode."""
+        colormap_params = {'weighted_average': self.quantity_name is not None}
+        
+        if render_mode == 'rgb':
+            colormap_params.update({'type': 'rgb', 'hdr': False, 'log': True})
+        elif render_mode == 'rgb-hdr':
+            colormap_params.update({'type': 'rgb', 'hdr': True, 'log': True})
+        elif render_mode == 'bivariate':
+            colormap_params.update({'type': 'bivariate'})
+        elif render_mode == 'surface':
+            colormap_params.update({'type': 'surface'})
+        else:  # 'univariate'
+            colormap_params.update({'type': 'density'})
+            
+        return colormap_params
+
+    def _initialize_sph_and_colormap_and_bar(self, colormap_name = None):
+        """(Re-)initialize SPH, colormap and colorbar"""
+
+        if self._sph is not None:
+            old_rotation = self._sph.rotation_matrix
+            old_position = self._sph.position_offset
+            old_scale = self._sph.scale
+        else:
+            old_rotation = None
+            old_position = None
+            old_scale = None
+
+        if self._periodic_tiling:
+            self._sph = periodic_sph.PeriodicSPH(self, self._render_resolution)
+        else:
+            # Use render mode to select SPH class
+            sph_class = self._get_sph_class_for_render_mode_and_dimension(self._render_mode,
+                                                                          self.particle_buffers.get_mass_and_quantity_buffers_dimension())
+            logger.info(f"Using {sph_class.__name__} renderer for render mode '{self._render_mode}'")
+            self._sph = sph_class(self, self._render_resolution)
+
+        self.reset_view(rotation_matrix = old_rotation, position_offset = old_position, scale = old_scale)
+        self.invalidate()
+
+        if colormap_name is None:
+            colormap_name = self._colormap.get_parameter('colormap_name')
+
+        self.render_texture = self._sph.get_output_texture()
+
+        self._colormap: colormap.ColormapHolder = colormap.ColormapHolder(self.device, self.render_texture,
+                                                                          self.canvas_format)
+        self._colormap.update_parameters({'colormap_name': colormap_name})
+
+        self._initialize_colormap_and_bar()
 
     def _setup_wgpu(self):
-        self.adapter: wgpu.GPUAdapter = wgpu.gpu.request_adapter(power_preference="high-performance")
+        self.adapter: wgpu.GPUAdapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
+        logger.info(f"GPU device: {self.adapter.info['adapter_type']} ({self.adapter.info['device']})")
         if self.device is None:
-            max_buffer_size = self.adapter.limits['max_buffer_size']
+            max_buffer_size = self.adapter.limits['max-buffer-size']
             # on some systems, this is 2^64 which can lead to overflows
             if max_buffer_size > 2**63:
                 max_buffer_size = 2**63
-            type(self).device: wgpu.GPUDevice = self.adapter.request_device(
-                required_features=["TextureAdapterSpecificFormatFeatures", "float32-filterable"],
+            type(self).device: wgpu.GPUDevice = self.adapter.request_device_sync(
+                required_features=["texture-adapter-specific-format-features", "float32-filterable",
+                                   "indirect-first-instance"],
                 required_limits={"max_buffer_size": max_buffer_size})
-        self.context: wgpu.GPUCanvasContext = self.canvas.get_context()
-        self.canvas_format = self.context.get_preferred_format(self.adapter)
-        if self.canvas_format.endswith("-srgb"):
-            # matplotlib colours aren't srgb. It might be better to convert
-            # but for now, just stop the canvas being srgb
-            self.canvas_format = self.canvas_format[:-5]
+        self.context: wgpu.GPUCanvasContext = self.canvas.get_context("wgpu")
+
+    def _render_mode_to_canvas_format(self, render_mode):
+        if render_mode is None:
+            return None
+        elif render_mode.endswith('hdr'):
+            format = "rgba16float"
+        else:
+            format = self.context.get_preferred_format(self.adapter)
+            if format.endswith("-srgb"):
+                # matplotlib colours aren't srgb. It might be better to convert
+                # but for now, just stop the canvas being srgb
+                format = format[:-5]
+        return format 
+        
+    def _configure_canvas_context(self):
+        self.canvas_format = self._render_mode_to_canvas_format(self._render_mode)
         self.context.configure(device=self.device, format=self.canvas_format)
-        self.render_texture: wgpu.GPUTexture = self.device.create_texture(
-            size=(self._render_resolution, self._render_resolution, 1),
-            usage=wgpu.TextureUsage.RENDER_ATTACHMENT |
-                  wgpu.TextureUsage.TEXTURE_BINDING |
-                  wgpu.TextureUsage.COPY_SRC,
-            format=wgpu.TextureFormat.rg32float,
-            label="sph_render_texture",
-        )
+        logger.info(f"Canvas format {self.canvas_format}")
 
     def invalidate(self, reason=DrawReason.CHANGE):
-        # NB no need to check if we're already pending a draw - wgpu.gui does that for us
+        self._sph.invalidate(reason)
+
+        # NB no need to check if we're already pending a draw - rendercanvas does that for us
         self.canvas.request_draw(lambda: self.draw(reason))
 
     def rotate(self, x_angle, y_angle):
         dx_rotation_matrix = self._x_rotation_matrix(x_angle)
         dy_rotation_matrix = self._y_rotation_matrix(y_angle)
         self.rotation_matrix = dx_rotation_matrix @ dy_rotation_matrix @ self.rotation_matrix
-    
-    # this function is used to shift the vmin/vmax values of the colormap based on the value (exponent) of the UI contrast slider    
-    def set_colormap_exponent(self, exponent):
-        vmin = self.original_vmin
-        vmax = self.original_vmax
 
-        span = vmax - vmin # range between original vmin and vmax
+    @property
+    def colormap(self):
+        return self._colormap
 
-        # make sure exponent is within bounds
-        exponent = np.clip(exponent, 0.5, 1.5)
+    def _update_render_mode(self, new_render_mode, revert_on_failure=True):
+        self._validate_render_mode(new_render_mode)
 
-        # boost dark areas (right side of slider)
-        if exponent > 1.0:
-            factor = (exponent - 1.0) * span * 0.8 # when on right side of slider, we are shifting the vmax downwards to boost the dark areas
-            new_vmin = vmin
-            new_vmax = vmax - factor
-        # boost bright areas (left side of slider)
-        elif exponent < 1.0: # use exponent to shift vmin/vmax from original values
-            factor = (1.0 - exponent) * span * 0.8  # when on left side of slider, we are shifting the vmin upwards to boost the bright areas
-            new_vmin = vmin + factor
-            new_vmax = vmax
-        # if exponent is 1, maintain original vmin/vmax values
-        else:
-            new_vmin = vmin
-            new_vmax = vmax
+        old_render_mode = getattr(self, "_render_mode", None)   
+        self._render_mode = new_render_mode
 
-        # update vmin and vmax
-        self.vmin = new_vmin
-        self.vmax = new_vmax
+        logger.info(f"Initializing pipeline for render mode '{self._render_mode}'")
+        try:
+            if self._render_mode_to_canvas_format(old_render_mode) != self._render_mode_to_canvas_format(self._render_mode):
+                # If canvas format changes, reconfigure the canvas context:
+                self._configure_canvas_context()
+
+                # when canvas format changes we need to re-initialize the overlays:
+                self._initialize_overlays()
+
+            self._initialize_sph_and_colormap_and_bar()
+        except:
+            if revert_on_failure:
+                logger.error(f"Failed to update render mode to '{new_render_mode}'; reverting to '{old_render_mode}'")
+                self._update_render_mode(old_render_mode, revert_on_failure=False)
+            raise
+
+        
         self.invalidate(DrawReason.CHANGE)
 
-    def set_colormap(self, cmap: matplotlib.colors.Colormap): # set colormap to a matplotlib colormap
-        lut = cmap(np.linspace(0, 1, 256))[:, :3] # to use in topsy we have to convert the colormap format
-        current_quantity = self.quantity_name
-        if current_quantity is not None:
-            self.data_loader.quantity_name = None
-        topsy_cmap = colormap.Colormap(self, weighted_average=False) # create topsy colormap object
-        topsy_cmap.set_custom_lut(lut) # set the custom LUT to the topsy colormap
-        self._colormap = topsy_cmap
-
-        self._colormap_name = "__custom__" # set the colormap name to custom
-
-        # for colorbar - autorange vmin/vmax and store them
-        self._colormap.autorange_vmin_vmax()
-        # self.vmin_vmax_is_set = True
-        self.original_vmin = self._colormap.vmin
-        self.original_vmax = self._colormap.vmax
-        self.vmin_vmax_is_set = True
-
-        # set colorbar
-        self._colorbar = colorbar.ColorbarOverlay(
-        self,
-        self._colormap.vmin,
-        self._colormap.vmax,
-        self._colormap,
-        self._get_colorbar_label()
-    )
-        
-        if current_quantity is not None:
-            self.data_loader.quantity_name = current_quantity
-
-            self._colormap = colormap.Colormap(self, weighted_average=True) # create topsy colormap object
-            self._colormap.set_custom_lut(lut)
-
-            self.vmin_vmax_is_set = False
-            self._colormap.autorange_vmin_vmax()
-            self.original_vmin = self._colormap.vmin
-            self.original_vmax = self._colormap.vmax
-            self.vmin_vmax_is_set = True
-
-            self._colorbar = colorbar.ColorbarOverlay(
-                self,
-                self._colormap.vmin,
-                self._colormap.vmax,
-                self._colormap,
-                self._get_colorbar_label()
-            )
-
-        self.invalidate() # update the colormap and colorbar
-
+    def _validate_render_mode(self, new_render_mode):
+        valid_modes = {'univariate', 'bivariate', 'rgb', 'rgb-hdr', 'surface'}
+        if new_render_mode not in valid_modes:
+            raise ValueError(f"Invalid render_mode '{new_render_mode}'. Valid modes: {valid_modes}")
+    
+ 
     @property
     def rotation_matrix(self):
         return self._sph.rotation_matrix
@@ -227,16 +263,6 @@ class VisualizerBase:
         self.invalidate()
 
     @property
-    def colormap_name(self):
-        return self._colormap_name
-
-    @colormap_name.setter
-    def colormap_name(self, value):
-        self._colormap_name = value
-        self._reinitialize_colormap_and_bar()
-        self.invalidate(reason=DrawReason.PRESENTATION_CHANGE)
-
-    @property
     def position_offset(self):
         return self._sph.position_offset
 
@@ -245,50 +271,33 @@ class VisualizerBase:
         self._sph.position_offset = value
         self.invalidate()
 
-    def reset_view(self):
-        self._sph.rotation_matrix = np.eye(3)
-        self.scale = config.DEFAULT_SCALE
-        self._sph.position_offset = np.zeros(3)
+    @property
+    def render_mode(self):
+        return self._render_mode 
+    
+    @render_mode.setter 
+    def render_mode(self, value):
+        self._update_render_mode(value)
 
-    def shrink_sphere(self):
-        if hasattr(self, "_sphere_overlay"):
-            self._sphere_overlay.set_radius(self._sphere_overlay._radius * 0.9)
-            self.invalidate()
+    def reset_view(self, rotation_matrix=None, position_offset=None, scale=None):
+        """Reset to the default view, or a specified rotation/position/scale if provided."""
+        if rotation_matrix is None:
+            rotation_matrix = np.eye(3)
+        if position_offset is None:
+            position_offset = -self.data_loader.get_initial_center()
+            logger.info(f"Position offset: {position_offset}")
+        if scale is None:
+            scale = self.data_loader.get_initial_view_width()
 
-    def expand_sphere(self):
-        if hasattr(self, "_sphere_overlay"):
-            self._sphere_overlay.set_radius(self._sphere_overlay._radius * 1.1)
-            self.invalidate()
-
-    def move_sphere(self, dx=0.0, dy=0.0, dz=0.0):
-        if not hasattr(self, "_sphere_overlay"):
-            return
-        current_pos = self._sphere_overlay.position
-        new_pos = current_pos + np.array([dx, dy, dz], dtype=np.float32)
-        self._sphere_overlay.set_position_and_radius(new_pos, self._sphere_overlay._radius)
-        self.invalidate()
-
-    def show_average_properties_in_sphere(self):
-        """Find particles in sphere and show averaged properties in the popup."""
-        if not (self.show_sphere and hasattr(self, "_sphere_overlay")):
-            return
-
-        center = self._sphere_overlay._position
-        radius = self._sphere_overlay._radius
-        particles = self.find_particles_in_sphere(center, radius)
-        print(f"[SPHERE] Found {len(particles)} particles inside sphere")
-        print(particles)
-
-        if particles.shape[0] > 0:
-            avg_props = self.get_average_properties(particles)
-
-            if hasattr(self.canvas, "popup"):
-                self.canvas.popup.update_info(avg_props)
+        self._sph.rotation_matrix = rotation_matrix
+        self._sph.scale = scale
+        self._sph.position_offset = position_offset
 
     @property
     def scale(self):
         """Return the scalefactor from kpc to viewport coordinates. Viewport will therefore be 2*scale wide."""
         return self._sph.scale
+    
     @scale.setter
     def scale(self, value):
         self._sph.scale = value
@@ -297,19 +306,17 @@ class VisualizerBase:
     @property
     def quantity_name(self):
         """The name of the quantity being visualised, or None if density projection."""
-        return self.data_loader.quantity_name
+        return self.particle_buffers.quantity_name
 
     @property
     def averaging(self):
         """True if the quantity being visualised is a weighted average, False if it is a mass projection."""
-        return self.data_loader.quantity_name is not None
+        return self.quantity_name is not None
 
     @quantity_name.setter
     def quantity_name(self, value):
-        has_custom_colormap = self._colormap_name == "__custom__" # check if colormap is custom
-        custom_lut = None
-        if has_custom_colormap and hasattr(self._colormap, "custom_lut"):
-            custom_lut = self._colormap.custom_lut.copy() # copy the custom LUT to avoid modifying the original one
+        if value == self.particle_buffers.quantity_name:
+            return
 
         if value is not None:
             # see if we can get it. Assume it'll be cached, so this won't waste time.
@@ -318,42 +325,127 @@ class VisualizerBase:
             except Exception as e:
                 raise ValueError(f"Unable to get quantity named '{value}'") from e
 
-        self.data_loader.quantity_name = value
-        self.vmin_vmax_is_set = False
-        self._reinitialize_colormap_and_bar()
+        old_sph_input_dim =  self.particle_buffers.get_mass_and_quantity_buffers_dimension()
+        self.particle_buffers.quantity_name = value
+        if self.particle_buffers.get_mass_and_quantity_buffers_dimension() != old_sph_input_dim:
+            logger.info("Mass/quantity buffer dimension changed; reinitializing SPH and colormap")
+            self._initialize_sph_and_colormap_and_bar()
 
-        if has_custom_colormap and custom_lut is not None: # if there was a custom LUT before quantity was changed, reapply the LUT to the initialized colormap
-            self._colormap.set_custom_lut(custom_lut) # set the custom LUT to the colormap
+        self.invalidate(DrawReason.CHANGE)
+        self._colormap.update_parameters({'vmin': None, 'vmax': None, 'log': None})
+        self._initialize_colormap_and_bar()
 
-        self.invalidate()
 
-    def _reinitialize_colormap_and_bar(self):
-        if self._colormap_name == "__custom__": # handle custom colormap
-            if hasattr(self._colormap, "custom_lut") and getattr(self._colormap, "use_custom_lut", False): # if the colormap has attribute custom_lut and use_custom_lut is false, then we need to set the custom LUT
-                lut = self._colormap.custom_lut # custom LUT is a numpy array of shape (256,3)
-                vmin, vmax, log_scale = self.vmin, self.vmax, self.log_scale
-                self._colormap = colormap.Colormap(self, weighted_average=self.quantity_name is not None)
-                self._colormap.set_custom_lut(lut) # set the custom LUT to the colormap
-                if self.vmin_vmax_is_set:
-                    self._colormap.vmin = vmin
-                    self._colormap.vmax = vmax
-                    self._colormap.log_scale = log_scale
-                self._colorbar = colorbar.ColorbarOverlay(self, self.vmin, self.vmax, self._colormap, self._get_colorbar_label()) # set the colorbar to the custom colormap object
+    def colormap_autorange(self):
+        self._colormap.autorange(self._sph.get_image())
+        self._store_original_vmin_vmax()
+        self.invalidate(DrawReason.PRESENTATION_CHANGE)
+
+    def _store_original_vmin_vmax(self):
+        self.original_vmin = self._colormap.get_parameter('vmin')
+        self.original_vmax = self._colormap.get_parameter('vmax')
+
+    @property
+    def vmin(self):
+        return self._colormap.get_parameter('vmin')
+
+    @vmin.setter
+    def vmin(self, value):
+        self._colormap.update_parameters({'vmin': value})
+        self.invalidate(DrawReason.PRESENTATION_CHANGE)
+
+    @property
+    def vmax(self):
+        return self._colormap.get_parameter('vmax')
+
+    @vmax.setter
+    def vmax(self, value):
+        self._colormap.update_parameters({'vmax': value})
+        self.invalidate(DrawReason.PRESENTATION_CHANGE)
+
+    def set_vmin_vmax(self, vmin, vmax, as_original=False):
+        """Set the colormap range. If as_original is True, also use it as the reference for the contrast slider."""
+        self._colormap.update_parameters({'vmin': vmin, 'vmax': vmax})
+        if as_original:
+            self._store_original_vmin_vmax()
+        self.invalidate(DrawReason.PRESENTATION_CHANGE)
+
+    def set_colormap_exponent(self, exponent):
+        """Shift vmin/vmax relative to the original range, based on the UI contrast slider.
+
+        exponent is in the range 0.5 to 1.5. Values above 1 lower vmax (boosting dark areas); values
+        below 1 raise vmin (boosting bright areas). A value of 1 restores the original range.
+        """
+        if self.original_vmin is None or self.original_vmax is None:
+            self._store_original_vmin_vmax()
+        vmin = self.original_vmin
+        vmax = self.original_vmax
+        if vmin is None or vmax is None:
             return
 
-        # handle standard colormaps
-        vmin, vmax, log_scale = self.vmin, self.vmax, self.log_scale
-        self._colormap = colormap.Colormap(self, weighted_average=self.quantity_name is not None)
-        if self.vmin_vmax_is_set:
-            self._colormap.vmin = vmin
-            self._colormap.vmax = vmax
-            self._colormap.log_scale = log_scale
-        self._colorbar = colorbar.ColorbarOverlay(self, self.vmin, self.vmax, self.colormap_name,
-                                                  self._get_colorbar_label())
+        span = vmax - vmin
+        exponent = float(np.clip(exponent, 0.5, 1.5))
+
+        if exponent > 1.0:
+            new_vmin = vmin
+            new_vmax = vmax - (exponent - 1.0) * span * 0.8
+        elif exponent < 1.0:
+            new_vmin = vmin + (1.0 - exponent) * span * 0.8
+            new_vmax = vmax
+        else:
+            new_vmin, new_vmax = vmin, vmax
+
+        self._colormap.update_parameters({'vmin': new_vmin, 'vmax': new_vmax})
+        self.invalidate(DrawReason.PRESENTATION_CHANGE)
+
+    def set_colormap(self, cmap):
+        """Set the colormap to a matplotlib colormap object (e.g. one imported from a file) or a registered name.
+
+        Custom colormap objects are registered with matplotlib so that the colormap, colorbar and
+        saved images can all refer to them by name, and so that they persist when the quantity changes.
+        """
+        import matplotlib
+        if isinstance(cmap, str):
+            name = cmap
+        else:
+            name = cmap.name
+            if name in matplotlib.colormaps and matplotlib.colormaps[name] != cmap:
+                matplotlib.colormaps.unregister(name)
+            if name not in matplotlib.colormaps:
+                matplotlib.colormaps.register(cmap, name=name)
+        self._colormap.update_parameters({'colormap_name': name})
+        self.invalidate(DrawReason.PRESENTATION_CHANGE)
+
+    def _initialize_colormap_and_bar(self):
+        """Reinitialize the colormap and colorbar.
+
+        """
+        # Get colormap parameters based on render mode
+        colormap_params = self._get_colormap_parameters_for_render_mode(self._render_mode)
+
+        changed_type = self._colormap.update_parameters(colormap_params)
+
+        colormap_params = self._colormap.get_parameters()
+
+        show_colorbar = (colormap_params['type'] not in ('rgb', 'surface')
+                         or (colormap_params['type'] == 'surface' and colormap_params['weighted_average']))
+
+        if changed_type or colormap_params['vmin'] is None or colormap_params['vmax'] is None:
+            logger.info("Autorange colormap parameters")
+            self._colormap.autorange(self._sph.get_image())
+            colormap_params = self._colormap.get_parameters()
+            self._store_original_vmin_vmax()
+
+        if show_colorbar:
+            self._colorbar = colorbar.ColorbarOverlay(self, colormap_params['vmin'], colormap_params['vmax'],
+                                                      colormap_params['colormap_name'], self._get_colorbar_label())
+        else:
+            self._colorbar = None
+
 
     def _get_colorbar_label(self):
-        label = self.data_loader.get_quantity_label()
-        if self._colormap.log_scale:
+        label = self.data_loader.get_quantity_label(self.quantity_name)
+        if self._colormap.get_parameter('log'):
             label = r"$\log_{10}$ " + label
         return label
 
@@ -369,11 +461,6 @@ class VisualizerBase:
                          [0, 1, 0],
                          [-np.sin(angle), 0, np.cos(angle)]])
 
-    def _check_whether_inactive(self):
-        if time.time()-self._last_lores_draw_time>config.FULL_RESOLUTION_RENDER_AFTER*0.95:
-            self._last_lores_draw_time = np.inf # prevent this from being called again
-            self.invalidate(reason=DrawReason.REFINE)
-
     @contextmanager
     def prevent_sph_rendering(self):
         self._prevent_sph_rendering = True
@@ -382,44 +469,11 @@ class VisualizerBase:
         finally:
             self._prevent_sph_rendering = False
 
-    def draw(self, reason, target_texture_view=None):
-
-
-        if reason == DrawReason.REFINE or reason == DrawReason.EXPORT:
-            self._sph.downsample_factor = 1
-
-        if reason!=DrawReason.PRESENTATION_CHANGE and (not self._prevent_sph_rendering):
-            ce_label = "sph_render"
-            # labelling this is useful for understanding performance in macos instruments
-            if self._sph.downsample_factor>1:
-                ce_label += f"_ds{self._sph.downsample_factor:d}"
-            else:
-                ce_label += "_fullres"
-
-            command_encoder : wgpu.GPUCommandEncoder = self.device.create_command_encoder(label=ce_label)
-            self._sph.encode_render_pass(command_encoder)
-
-            with self._render_timer:
-                self.device.queue.submit([command_encoder.finish()])
-
-        if not self.vmin_vmax_is_set:
-            logger.info("Setting vmin/vmax - testing")
-            self._colormap.autorange_vmin_vmax()
-            self.vmin_vmax_is_set = True
-
-            self.original_vmin = self._colormap.vmin # set original vmin/vmax values for visualizer to use -> without this, visualizer uses default vmin/vmax (0,1) to reference for the colormap shifting limits
-            self.original_vmax = self._colormap.vmax
-
-            self._refresh_colorbar()
-
+    def _encode_draw(self, target_texture_view):
         command_encoder = self.device.create_command_encoder()
 
-        if target_texture_view is None:
-            target_texture_view = self.canvas.get_context().get_current_texture().create_view()
-
-
         self._colormap.encode_render_pass(command_encoder, target_texture_view)
-        if self.show_colorbar:
+        if self.show_colorbar and self._colorbar is not None:
             self._colorbar.encode_render_pass(command_encoder, target_texture_view)
         if self.show_scalebar:
             self._scalebar.encode_render_pass(command_encoder, target_texture_view)
@@ -430,61 +484,32 @@ class VisualizerBase:
         if self._periodic_tiling:
             self._cube.encode_render_pass(command_encoder, target_texture_view)
 
-        if reason == DrawReason.REFINE:
-            self.display_status("Full-res render took {:.2f} s".format(self._render_timer.last_duration, timeout=0.1))
-
         if self.show_status:
             self._update_and_display_status(command_encoder, target_texture_view)
 
-        self.device.queue.submit([command_encoder.finish()])
+        result = command_encoder.finish()
+        return result
 
+    def draw(self, reason, target_texture_view=None):
 
+        if target_texture_view is None:
+            target_texture_view = self.canvas.get_context("wgpu").get_current_texture().create_view()
 
-        if reason != DrawReason.PRESENTATION_CHANGE and reason != DrawReason.EXPORT and (not self._prevent_sph_rendering):
-            if self._sph.downsample_factor>1:
-                self._last_lores_draw_time = time.time()
-                self.canvas.call_later(config.FULL_RESOLUTION_RENDER_AFTER, self._check_whether_inactive)
-            elif self._render_timer.last_duration>1/config.TARGET_FPS and self._sph.downsample_factor==1:
-                # this will affect the NEXT frame, not this one!
-                self._sph.downsample_factor = int(np.floor(float(config.TARGET_FPS)*self._render_timer.last_duration))
+        command_buffer_future = self._encoder_executor.submit(self._encode_draw, target_texture_view)
 
-    @property
-    def vmin(self):
-        return self._colormap.vmin
+        if not self._prevent_sph_rendering:
+            self.render_sph(reason)
 
-    @property
-    def vmax(self):
-        return self._colormap.vmax
+        self._colormap.set_scaling(*target_texture_view.size[:2], self._sph.last_render_mass_scale)
 
-    @vmin.setter
-    def vmin(self, value):
-        self._colormap.vmin = value
-        self.vmin_vmax_is_set = True
-        self._refresh_colorbar()
-        self.invalidate()
+        self.device.queue.submit([command_buffer_future.result()])
 
-    @vmax.setter
-    def vmax(self, value):
-        self._colormap.vmax = value
-        self.vmin_vmax_is_set = True
-        self._refresh_colorbar()
-        self.invalidate()
+        if reason != DrawReason.EXPORT and (not self._prevent_sph_rendering):
+            if self._sph.needs_refine():
+                self.invalidate(DrawReason.REFINE)
 
-    @property
-    def log_scale(self):
-        return self._colormap.log_scale
-
-    @log_scale.setter
-    def log_scale(self, value):
-        self._colormap.log_scale = value
-        self._refresh_colorbar()
-        self.invalidate()
-
-    def _refresh_colorbar(self):
-        self._colorbar.vmin = self._colormap.vmin
-        self._colorbar.vmax = self._colormap.vmax
-        self._colorbar.label = self._get_colorbar_label()
-        self._colorbar.update()
+    def render_sph(self, draw_reason = DrawReason.CHANGE):
+        self._sph.render(draw_reason)
 
     def sph_clipspace_to_screen_clipspace_matrix(self):
         aspect_ratio = self.canvas.width_physical / self.canvas.height_physical
@@ -517,35 +542,78 @@ class VisualizerBase:
                 self._last_status_update = now
                 self._status.update()
 
-        elif now - self._last_status_update > config.STATUS_LINE_UPDATE_INTERVAL:
+        elif now - self._last_status_update > config.STATUS_LINE_UPDATE_INTERVAL and hasattr(self._sph,'last_render_fps'):
             self._last_status_update = now
-            self._status.text = f"${1.0 / self._render_timer.running_mean_duration:.0f}$ fps"
-            if self._sph.downsample_factor > 1:
-                self._status.text += f", downsample={self._sph.downsample_factor:d}"
+            self._status.text = f"${self._sph.last_render_fps:.0f}$ fps"
+            factor = np.round(self._sph.last_render_mass_scale, 1)
+            if factor>1.1:
+                self._status.text += f" /{factor:.1f}ds"
+            geom_factor = self._sph._render_progression.get_fraction_volume_selected()
+            if geom_factor<0.9:
+                self._status.text += f" /{1./geom_factor:.1f}gf"
 
             self._status.update()
 
         self._status.encode_render_pass(command_encoder, target_texture_view)
 
     def get_sph_image(self) -> np.ndarray:
-        im = self.device.queue.read_texture({'texture':self.render_texture, 'origin':(0, 0, 0)},
-                                            {'bytes_per_row':8*self._render_resolution},
-                                            (self._render_resolution, self._render_resolution, 1))
-        np_im = np.frombuffer(im, dtype=np.float32).reshape((self._render_resolution, self._render_resolution, 2))
-        if self.averaging:
-            im = np_im[:,:,1]/np_im[:,:,0]
-        else:
-            im = np_im[:,:,0]
-        return im
+        """Get the logical content of the SPH image, possibly with post-processing but no colormaps"""
+        return self._colormap.sph_raw_output_to_content(self._sph.get_image())
+    
+    def get_sph_presentation_image(self) -> np.ndarray:
+        """Get the SPH image as a presentation image, i.e. with colormap applied but no additional layers such as colorbar."""
+        texture: wgpu.GPUTexture = self.device.create_texture(
+            size=(self._render_resolution, self._render_resolution, 1),
+            usage=wgpu.TextureUsage.RENDER_ATTACHMENT |
+                    wgpu.TextureUsage.COPY_SRC,
+            format=self.canvas_format,
+            label="output_texture",
+        )
 
-    def get_presentation_image(self) -> np.ndarray:
-        texture = self.context.get_current_texture()
+        self.render_sph(DrawReason.EXPORT)
+
+        self._colormap.set_scaling(self._render_resolution, self._render_resolution, self._sph.last_render_mass_scale)
+
+        command_encoder = self.device.create_command_encoder()
+        self._colormap.encode_render_pass(command_encoder, texture.create_view())
+        self.device.queue.submit([command_encoder.finish()])
+
+        return self._texture_to_rgba_numpy(texture)
+
+
+    def get_depth_image(self) -> np.ndarray:
+        return self._sph.get_depth_image()
+
+    def get_presentation_image(self, resolution=(640,480)) -> np.ndarray:
+        """Get the full presentation image, complete with layers such as colorbar, scalebar and status line"""
+        texture: wgpu.GPUTexture = self.device.create_texture(
+            size=(resolution[0], resolution[1], 1),
+            usage=wgpu.TextureUsage.RENDER_ATTACHMENT |
+                  wgpu.TextureUsage.COPY_SRC,
+            format=self.canvas_format,
+            label="output_texture",
+        )
+        self.draw(DrawReason.EXPORT, texture.create_view())
+
+        return self._texture_to_rgba_numpy(texture)
+
+    def _texture_to_rgba_numpy(self, texture):
         size = texture.size
-        bytes_per_pixel = 4 # NB this might be wrong in principle!
+
+        is_bgr = texture.format.startswith("bgr")
+
+        if texture.format.endswith("8unorm"):
+            bytes_per_pixel = 4
+            np_type = np.uint8
+        elif texture.format.endswith("16float"):
+            bytes_per_pixel = 8
+            np_type = np.float16
+        else:
+            raise ValueError(f"Unsupported texture format {texture.format}")
+
         data = self.device.queue.read_texture(
             {
                 "texture": texture,
-                "mip_level": 0,
                 "origin": (0, 0, 0),
             },
             {
@@ -556,38 +624,68 @@ class VisualizerBase:
             size,
         )
 
-        return np.frombuffer(data, np.uint8).reshape(size[1], size[0], 4)
+        result = np.frombuffer(data, np_type).reshape(size[1], size[0], 4)
+
+        if is_bgr:
+            result = result[..., [2, 1, 0, 3]]
+
+        return result
 
 
     def save(self, filename='output.pdf'):
-        image = self.get_sph_image()
-        import matplotlib.pyplot as p
-        fig = p.figure()
-        p.clf()
-        p.set_cmap(self.colormap_name)
-        extent = np.array([-1., 1., -1., 1.])*self.scale
-        if self._colormap.log_scale:
-            image = np.log10(image)
+        """Save the current view to a file, either as a numpy array or as a matplotlib image.
+        
+        If a numpy array, the logical content of the SPH image is saved, i.e. without colormaps.
+        
+        If a matplotlib image, the SPH image is colormapped and saved as an image using matplotlib to add
+        the colorbar and axes so that these are rendered to vectors if a pdf is requested.
 
-        p.imshow(image,
-                 vmin=self._colormap.vmin,
-                 vmax=self._colormap.vmax,
-                 extent=extent)
-        p.xlabel("$x$/kpc")
-        p.colorbar().set_label(self._colorbar.label)
-        p.savefig(filename)
-        p.close(fig)
+        Note that matplotlib is never used to perform the colormapping, so that bivariate and surface rendering
+        outputs correctly.
+        """
+        self._sph.render(DrawReason.EXPORT)
+        if filename.endswith(".npy"):
+            image = self.get_sph_image()
+            np.save(filename, image)
+        else:
+            import matplotlib.pyplot as p
+            colormap_params = self._colormap.get_parameters()
+
+            fig = p.figure()
+            p.clf()
+            p.set_cmap(colormap_params['colormap_name'])
+
+            image = self.get_sph_presentation_image()
+
+            extent = np.array([-1., 1., -1., 1.])*self.scale
+
+            p.imshow(image, extent=extent)
+            p.xlabel("$x$/kpc")
+
+            cb_vmin = self._colormap.get_parameter('vmin')
+            cb_vmax = self._colormap.get_parameter('vmax')
+
+            if self._colorbar is not None:
+                p.colorbar(
+                    p.cm.ScalarMappable(
+                        norm=p.Normalize(vmin=cb_vmin, vmax=cb_vmax),
+                        cmap=colormap_params['colormap_name'],
+                    ),
+                    ax = p.gca()
+                ).set_label(self._colorbar.label)
+            p.savefig(filename)
+            p.close(fig)
 
     def show(self, force=False):
-        from wgpu.gui import jupyter
-        if isinstance(self.canvas, jupyter.WgpuCanvas):
+        from rendercanvas import jupyter
+        if isinstance(self.canvas, jupyter.RenderCanvas):
             return self.canvas
         else:
-            from wgpu.gui import qt # can only safely import this if we think we're running in a qt environment
-            assert isinstance(self.canvas, qt.WgpuCanvas)
+            from rendercanvas import qt # can only safely import this if we think we're running in a qt environment
+            assert isinstance(self.canvas, qt.RenderCanvas)
             self.canvas.show()
             if force or not util.is_inside_ipython():
-                qt.run()
+                qt.loop.run()
             elif not util.is_ipython_running_qt_event_loop():
                 # is_inside_ipython_console must be True; if it were False, the previous branch would have run
                 # instead.
@@ -601,166 +699,155 @@ class VisualizerBase:
         #else:
         #    raise RuntimeError("The wgpu library is using a gui backend that topsy does not recognize")
 
-    def create_projection_matrix(self, fov=60, aspect_ratio=1.0, near=0.1, far=1000.0):
-        """Creates a simple perspective projection matrix for 3D coordinate conversion."""
-        f = 1.0 / np.tan(np.radians(fov) / 2.0)
-        return np.array([
-            [f / aspect_ratio, 0,  0,                                  0],
-            [0,               f,  0,                                  0],
-            [0,               0,  (far + near) / (near - far),       -1],
-            [0,               0,  (2 * far * near) / (near - far),    0]
-        ], dtype=np.float32)
-    
-    def screen_to_world(self, x, y, screen_width, screen_height):
-        """Convert 2D screen space (x, y) to a 3D world space ray."""
-        
-        import numpy as np  # Ensure numpy is imported
+    def _ipython_display_(self):
+        if isinstance(self.canvas, canvas.jupyter.VisualizerCanvas):
+            self.canvas.ipython_display_with_widgets()
+        else:
+            from IPython.display import display
+            display(repr(self))
 
-        # Step 1: Normalize screen coordinates to NDC (-1 to 1 range)
-        ndc_x = (2.0 * x) / screen_width - 1.0
-        ndc_y = 1.0 - (2.0 * y) / screen_height  # Flip Y-axis for OpenGL-style coordinates
-        
-        # Step 2: Convert to homogeneous clip space
-        clip_coords = np.array([ndc_x, ndc_y, -1.0, 1.0])  # Assume looking into -Z direction
+    # ------------------------------------------------------------------
+    # 3D region selection (sphere) and particle inspection
+    # ------------------------------------------------------------------
 
-        # Step 3: Convert to eye space using inverse projection matrix
-        inv_projection = np.linalg.inv(self.projection_matrix)  
-        eye_coords = inv_projection @ clip_coords
-        eye_coords = np.array([eye_coords[0], eye_coords[1], -1.0, 0.0])  # Reset depth
-
-        # Step 4: Convert to world space using inverse view matrix
-        inv_view = np.linalg.inv(self.view_matrix)  
-        world_ray = inv_view @ eye_coords
-        world_ray = world_ray[:3]  # Extract 3D direction
-
-        # Normalize the ray direction
-        world_ray = world_ray / np.linalg.norm(world_ray)
-        
-        return world_ray
-    
-    def get_particle_positions(self):
-        """Retrieve all particle positions from the loaded simulation."""
-        if not hasattr(self, "data_loader"):
-            print("Error: No data loader found.")
-            return np.array([])
-
-        # Assuming `self.data_loader` has a function to get positions
-        return self.data_loader.get_positions()
-    
-    def find_nearest_particle(self, ray_origin, ray_direction):
-        """Find the closest particle along the given ray."""
-        import numpy as np
-
-        positions = self.get_particle_positions()
-        if positions.size == 0:
-            print("No particle positions available.")
-            return None
-
-        # Step 1: Compute the vector from the ray origin to each particle
-        ray_to_particles = positions - ray_origin
-
-        # Step 2: Project this vector onto the ray direction
-        projections = np.dot(ray_to_particles, ray_direction)
-
-        # Step 3: Compute perpendicular distance from ray to particles
-        closest_points = ray_origin + np.outer(projections, ray_direction)
-        distances = np.linalg.norm(positions - closest_points, axis=1)
-
-        # Step 4: Find the particle with the smallest perpendicular distance
-        min_index = np.argmin(distances)
-        min_distance = distances[min_index]
-
-        # Step 5: Define a selection threshold (adjust as needed)
-        selection_threshold = 0.05  # Adjust based on your simulation scale
-
-        if min_distance < selection_threshold:
-            print(f"Selected Particle {min_index} at {positions[min_index]} (Distance: {min_distance})")
-            return positions[min_index]  # Return the selected particle position
-
-        print("No particle selected.")
-        return None
-
-    def get_particle_properties(self, particle_position):
-        """Retrieve and print all available properties of the selected particle dynamically."""
-        import numpy as np
-
-        if not hasattr(self, "data_loader"):
-            print("Error: No data loader found.")
-            return {}
-
-        positions = self.get_particle_positions()
-        if positions.size == 0:
-            print("No particle positions available.")
-            return {}
-
-        # Find the index of the selected particle
-        index = np.where((positions == particle_position).all(axis=1))[0]
-        if index.size == 0:
-            print("Error: Selected particle not found in dataset.")
-            return {}
-
-        index = index[0]  # Get the first match
-
-        # Get all available properties in the dataset
-        available_properties = list(self.data_loader.snapshot.keys())
-
-        # Dynamically retrieve and store properties
-        properties = {}
-        for prop_name in available_properties:
-            try:
-                prop_value = self.data_loader.get_named_quantity(prop_name)[index]
-                properties[prop_name.capitalize()] = prop_value
-            except KeyError:
-                continue  # Skip missing properties
-
-        return properties
-    
     def toggle_sphere_visibility(self, show):
         self.show_sphere = show
-        self.invalidate()
+        self.invalidate(DrawReason.PRESENTATION_CHANGE)
 
-    def get_average_properties(self, selected_positions):
-        """Compute average mass, density, temperature for given positions."""
-        pos_all = self.data_loader.get_positions()
-        indices = np.flatnonzero((pos_all[:, None] == selected_positions).all(-1).any(1))
+    def shrink_sphere(self):
+        self._sphere_overlay.set_radius(self._sphere_overlay.radius * 0.9)
 
+    def expand_sphere(self):
+        self._sphere_overlay.set_radius(self._sphere_overlay.radius * 1.1)
+
+    def move_sphere(self, dx=0.0, dy=0.0, dz=0.0):
+        self._sphere_overlay.move_by((dx, dy, dz))
+
+    def find_particle_indices_in_sphere(self, center, radius):
+        """Return the indices of particles within radius of center"""
+        all_positions = self.data_loader.get_positions()
+        dists = np.linalg.norm(all_positions - np.asarray(center), axis=1)
+        indices = np.flatnonzero(dists <= radius)
+        logger.info(f"Found {len(indices)} particles in sphere.")
+        return indices
+
+    def find_particles_in_sphere(self, center, radius):
+        """Return the positions of particles within radius of center"""
+        return self.data_loader.get_positions()[self.find_particle_indices_in_sphere(center, radius)]
+
+    def get_average_properties(self, indices):
+        """Compute average mass, density, temperature for the particles with the given indices."""
         props = {}
+        if len(indices) == 0:
+            return props
         for key in ["mass", "rho", "temp"]:
             try:
-                values = self.data_loader.get_named_quantity(key)[indices]
+                if key == "mass":
+                    values = self.data_loader.get_mass()[indices]
+                else:
+                    values = self.data_loader.get_named_quantity(key)[indices]
                 props[key.capitalize()] = float(np.mean(values))
             except Exception:
                 continue
         return props
 
+    def show_average_properties_in_sphere(self):
+        """Find particles in sphere and show averaged properties in the popup."""
+        if not self.show_sphere:
+            return
 
+        indices = self.find_particle_indices_in_sphere(self._sphere_overlay.position, self._sphere_overlay.radius)
+        avg_props = self.get_average_properties(indices)
+        avg_props = {"Particles": len(indices)} | avg_props
 
-    def enable_split_view(self, second_canvas):
-        #Enable split-screen mode.
+        if hasattr(self.canvas, "popup"):
+            self.canvas.popup.update_info(avg_props)
+        else:
+            print(avg_props)
+        return avg_props
+
+    @staticmethod
+    def create_projection_matrix(fov=60, aspect_ratio=1.0, near=0.1, far=1000.0):
+        """Creates a simple perspective projection matrix for 3D coordinate conversion."""
+        f = 1.0 / np.tan(np.radians(fov) / 2.0)
+        return np.array([
+            [f / aspect_ratio, 0, 0, 0],
+            [0, f, 0, 0],
+            [0, 0, (far + near) / (near - far), -1],
+            [0, 0, (2 * far * near) / (near - far), 0]
+        ], dtype=np.float32)
+
+    def screen_to_world(self, x, y, screen_width, screen_height, projection_matrix=None, view_matrix=None):
+        """Convert 2D screen space (x, y) to a 3D world space ray direction.
+
+        NB this uses a generic perspective projection, not topsy's own camera transform, so is
+        currently only approximate (it is not yet wired up to mouse clicks)."""
+        if projection_matrix is None:
+            projection_matrix = self.create_projection_matrix()
+        if view_matrix is None:
+            view_matrix = np.eye(4)
+
+        ndc_x = (2.0 * x) / screen_width - 1.0
+        ndc_y = 1.0 - (2.0 * y) / screen_height
+        clip_coords = np.array([ndc_x, ndc_y, -1.0, 1.0])
+
+        eye_coords = np.linalg.inv(projection_matrix) @ clip_coords
+        eye_coords = np.array([eye_coords[0], eye_coords[1], -1.0, 0.0])
+
+        world_ray = (np.linalg.inv(view_matrix) @ eye_coords)[:3]
+        return world_ray / np.linalg.norm(world_ray)
+
+    def get_particle_positions(self):
+        """Retrieve all particle positions from the loaded simulation."""
+        return self.data_loader.get_positions()
+
+    def find_nearest_particle(self, ray_origin, ray_direction, selection_threshold=0.05):
+        """Find the index of the particle closest to the given ray, or None if none within selection_threshold."""
+        positions = self.data_loader.get_positions()
+        if positions.size == 0:
+            return None
+
+        ray_direction = np.asarray(ray_direction) / np.linalg.norm(ray_direction)
+        ray_to_particles = positions - np.asarray(ray_origin)
+        projections = ray_to_particles @ ray_direction
+        closest_points = np.asarray(ray_origin) + np.outer(projections, ray_direction)
+        distances = np.linalg.norm(positions - closest_points, axis=1)
+
+        min_index = int(np.argmin(distances))
+        if distances[min_index] < selection_threshold:
+            return min_index
+        return None
+
+    def get_particle_properties(self, index):
+        """Retrieve all available named quantities for the particle with the given index."""
+        properties = {}
+        try:
+            names = self.data_loader.get_quantity_names()
+        except Exception:
+            return properties
+        for prop_name in names:
+            try:
+                properties[prop_name.capitalize()] = self.data_loader.get_named_quantity(prop_name)[index]
+            except Exception:
+                continue
+        return properties
+
+    # ------------------------------------------------------------------
+    # split screen
+    # ------------------------------------------------------------------
+
+    def enable_split_view(self, second_canvas=None):
+        """Enable split-screen mode; second_canvas is the canvas that mirrors the main view."""
         self.split_screen_enabled = True
-        logger.info("✅ Split view has been enabled in the visualizer.")
-
-        self.second_canvas = second_canvas # The second canvas to be used for split-screen mode
-
-
+        self.second_canvas = second_canvas
+        logger.info("Split view enabled")
         self.invalidate(DrawReason.PRESENTATION_CHANGE)
-        self.second_canvas.request_draw(lambda: self.draw(DrawReason.PRESENTATION_CHANGE, target_texture_view=self.second_canvas.get_context().get_current_texture().create_view()))
 
     def disable_split_view(self):
-        #Disable split-screen mode.
         self.split_screen_enabled = False
-        logger.info("🚫 Split view has been disabled in the visualizer.")
+        logger.info("Split view disabled")
         self.invalidate(DrawReason.PRESENTATION_CHANGE)
 
 
 class Visualizer(view_synchronizer.SynchronizationMixin, VisualizerBase):
-    def find_particles_in_sphere(self, center, radius):
-        # Get all particle positions from the data loader
-        all_positions = self.data_loader.get_positions()  # <--- this!
-
-        dists = np.linalg.norm(all_positions - center, axis=1)
-        mask = dists <= radius
-
-        logger.info(f"Found {np.sum(mask)} particles in sphere.")
-        return all_positions[mask]
-
+    pass

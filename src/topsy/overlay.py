@@ -11,11 +11,11 @@ if TYPE_CHECKING:
 
 class Overlay(metaclass=ABCMeta):
 
-    _blending = (
-                    wgpu.BlendFactor.src_alpha,
-                    wgpu.BlendFactor.one_minus_src_alpha,
-                    wgpu.BlendOperation.add,
-                 )
+    _blending = {
+        "src_factor": wgpu.BlendFactor.src_alpha,
+        "dst_factor": wgpu.BlendFactor.one_minus_src_alpha,
+        "operation": wgpu.BlendOperation.add
+    }
 
     MAX_INSTANCES = 128
     def __init__(self, visualizer: Visualizer, target_canvas_format=None):
@@ -114,12 +114,6 @@ class Overlay(metaclass=ABCMeta):
         self._device.queue.write_buffer(self._overlay_params_buffer, 0,
                                         np.array([x,y,w,h,x_t,y_t,w_t,h_t], dtype=np.float32).tobytes())
     def _setup_render_pipeline(self):
-
-
-        # bind group layout for:
-        # 0: uniform buffer
-        # 1: texture
-        # 2: sampler
         self._bind_group_layout = self._device.create_bind_group_layout(
             label="overlay_bind_group_layout",
             entries=[
@@ -229,6 +223,7 @@ class Overlay(metaclass=ABCMeta):
 
     def get_instance_offsets_and_weights(self):
         return np.array([[0.0,0.0]], dtype=np.float32), np.ones(1, dtype=np.float32)
+
     def encode_render_pass(self, command_encoder: wgpu.GPUCommandEncoder,
                            target_texture_view: wgpu.GPUTextureView,
                            clear=False):
@@ -269,9 +264,7 @@ class Overlay(metaclass=ABCMeta):
             self._contents = self.render_contents()
         return self._contents
 
-    def invalidate_contents(self):
-        """Mark the contents as invalid, needing a re-render"""
-        self._contents = None
+
     @abstractmethod
     def render_contents(self) -> np.ndarray:
         """Must return a 2D image with RGBA channels for display."""
